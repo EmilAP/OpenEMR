@@ -25,10 +25,12 @@ use OpenEMR\Common\Acl\AccessDeniedHelper;
 use OpenEMR\Common\Acl\AclMain;
 use OpenEMR\Common\Csrf\CsrfUtils;
 use OpenEMR\Common\Session\SessionWrapperFactory;
+use OpenEMR\Common\Uuid\UuidRegistry;
 use OpenEMR\Core\Header;
 use OpenEMR\Core\OEGlobalsBag;
 use OpenEMR\MedicalDevice\MedicalDevice;
 use OpenEMR\Services\PatientIssuesService;
+use OpenEMR\Services\PatientService;
 use OpenEMR\Services\Utils\DateFormatterUtils;
 
 $session = SessionWrapperFactory::getInstance()->getActiveSession();
@@ -75,6 +77,16 @@ if ($thistype && !$issue && !AclMain::aclCheckIssue($thistype, '', ['write', 'ad
 $tmp = getPatientData($thispid, "squad");
 if ($tmp['squad'] && !AclMain::aclCheckCore('squads', $tmp['squad'])) {
     AccessDeniedHelper::deny('Not authorized for squad: ' . $tmp['squad']);
+}
+
+// RaDE integration: resolve patient UUID and name for external launch context
+$radePatientContext = ['puuid' => '', 'name' => '', 'encounter' => $thisenc];
+$patientRow = getPatientData($thispid, "fname, lname, uuid");
+if (!empty($patientRow['uuid'])) {
+    $radePatientContext['puuid'] = UuidRegistry::uuidToString($patientRow['uuid']);
+}
+if (!empty($patientRow['fname']) || !empty($patientRow['lname'])) {
+    $radePatientContext['name'] = trim(($patientRow['fname'] ?? '') . ' ' . ($patientRow['lname'] ?? ''));
 }
 
 function ActiveIssueCodeRecycleFn($thispid2, $ISSUE_TYPES2): void
@@ -498,6 +510,8 @@ function getCodeText($code)
                 addSelectedCode(codes[i], codeTexts.has(codes[i]) ? codeTexts.get(codes[i]) : codes[i])
             }
         }
+
+        radeCheckMatch(); // RaDE integration
     }
 
     function closeme() {
@@ -724,6 +738,46 @@ function getCodeText($code)
             ?>
         });
     });
+
+    // --- RaDE Integration: keyword detection and launch button ---
+    var radeKeywords = [
+        'animal exposure', 'rabies', 'rabies exposure', 'potential rabies exposure',
+        'bite', 'dog bite', 'cat bite', 'bat exposure', 'bat bite',
+        'raccoon bite', 'skunk bite', 'fox bite', 'coyote bite',
+        'zoonotic', 'animal bite'
+    ];
+    var radeSelectedOptions = ['animal_exposure', 'potential_rabies_exposure'];
+    var radeContext = <?php echo json_encode($radePatientContext, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
+
+    function radeCheckMatch() {
+        var titleVal = (document.getElementById('form_title').value || '').toLowerCase().trim();
+        var titleIdVal = (document.querySelector('input[name="form_title_id"]').value || '').toLowerCase().trim();
+
+        // Check if a predefined issue option matches
+        var selectedMatch = radeSelectedOptions.some(function(opt) {
+            return titleIdVal === opt;
+        });
+
+        // Check if typed text contains a keyword
+        var keywordMatch = titleVal.length > 0 && radeKeywords.some(function(kw) {
+            return titleVal.indexOf(kw) !== -1;
+        });
+
+        var btn = document.getElementById('btn_rade_launch');
+        if (btn) {
+            btn.style.display = (selectedMatch || keywordMatch) ? '' : 'none';
+        }
+    }
+
+    function radeLaunch() {
+        var url = 'http://localhost:3000/intake'
+            + '?puuid=' + encodeURIComponent(radeContext.puuid)
+            + '&encounter=' + encodeURIComponent(radeContext.encounter)
+            + '&name=' + encodeURIComponent(radeContext.name);
+        window.open(url, '_blank', 'noopener');
+    }
+    // --- End RaDE Integration ---
+
     $('div').hide();
 </script>
 </head>
@@ -1003,6 +1057,9 @@ function getCodeText($code)
                         <div class="row">
                             <div class="col d-flex justify-content-end">
                                 <button type="button" class="btn btn-text mr-3" data-toggle="collapse" data-target="#expanded_options" aria-expanded="false" aria-controls="expanded_options"><?php echo xlt("Show More Fields"); ?>&nbsp;<i class="fa fa-angles-down"></i></button>
+                                <button type="button" id="btn_rade_launch" class="btn btn-warning mr-2" style="display:none;" onclick="radeLaunch()">
+                                    <i class="fa fa-external-link-alt"></i> <?php echo xlt('Launch RaDE Intake'); ?>
+                                </button>
                                 <div class="btn-group" role="group">
                                     <button type='submit' name='form_save' value="<?php echo xla('Save'); ?>" class="btn btn-primary btn-save"><?php echo xlt('Save'); ?></button>
                                     <button type="button" class="btn btn-secondary btn-cancel" onclick='closeme();'><?php echo xlt('Cancel'); ?></button>
@@ -1050,6 +1107,14 @@ function getCodeText($code)
         $('#expanded_options').on('shown.bs.collapse hidden.bs.collapse', toggleBtnExpOpts);
 
         onCodeSelectionChange()
+
+        // RaDE integration: listen for typed title changes
+        var titleField = document.getElementById('form_title');
+        if (titleField) {
+            titleField.addEventListener('input', radeCheckMatch);
+        }
+        // Run initial check in case editing an existing issue with matching title
+        radeCheckMatch();
     });
 </script>
 <?php validateUsingPageRules($_SERVER['PHP_SELF']); ?>
